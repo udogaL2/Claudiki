@@ -235,7 +235,8 @@ CREW_RANK = {ERROR: 0, WAITING: 1, WORKING: 2, IDLE: 3}
 # Метку в реестре Claude Code пишет то, что применилось через `--agent`, то есть имя
 # файла агента С префиксом плагина (`mjc-implementer`); в окружении агента
 # (CLAUDE_CODE_AGENT, MJC_ROLE) — голый id. Плагин снимает префикс так же.
-AGENT_ID_PREFIX = "mjc-"
+# `metaorc-` — роли того же набора для Orca (MetaJetCore/orca, `metaorc-launch`).
+AGENT_ID_PREFIXES = ("mjc-", "metaorc-")
 
 
 def role_of(agent: str | None, name: str | None) -> int:
@@ -246,8 +247,10 @@ def role_of(agent: str | None, name: str | None) -> int:
     и опознать его можно только по имени `<префикс>-orc`, которое даёт плагин.
     """
     agent_id = (agent or "").strip().lower()
-    if agent_id.startswith(AGENT_ID_PREFIX):
-        agent_id = agent_id[len(AGENT_ID_PREFIX):]
+    for prefix in AGENT_ID_PREFIXES:
+        if agent_id.startswith(prefix):
+            agent_id = agent_id[len(prefix):]
+            break
     by_id = ROLE_BY_ID.get(agent_id)
     if by_id:
         return by_id
