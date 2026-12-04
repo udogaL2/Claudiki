@@ -469,6 +469,15 @@ SLOT_PAY_PAIR = 2.0           # два одинаковых — ставка в�
 CRASH_EDGE = 100              # в сотых: 1.00
 CRASH_CAP = 10000             # x100 — «долетел до Луны», выплата без нажатия
 CRASH_HIST = 8                # столько прошлых взрывов в полоске истории
+# Защита от серий. Кривая 1/m честная, но треть раундов у неё взрывается ниже x1.5, и
+# это минимум для отдачи ≤100% — реже не сделать, не превратив «жать сразу» в баллы
+# без риска. Зато серию можно оборвать: после CRASH_PITY_RUN взрывов подряд ниже
+# CRASH_PITY_X следующий раунд доживает до него наверняка (дальше та же кривая 1/m).
+# Серия видна в истории, и её можно было бы «нафармить» ставкой в 1 балл, а потом
+# поставить максимум под гарантию, — поэтому гарантия действует, только если ставка
+# не больше самой маленькой ставки серии.
+CRASH_PITY_RUN = 3
+CRASH_PITY_X = 150            # в сотых
 CRASH_BETS = (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000)
 CRASH_MAXBET = -1             # ставка «макс»: предел на момент пуска
 # Предел ставки — доля счёта. Без него за три минуты сливалось 3000 баллов (живой
@@ -491,10 +500,17 @@ CRASH_INS_PCT = 10
 CR_NONE, CR_FLY, CR_CASHED, CR_REFUSED, CR_BUST = 0, 1, 2, 3, 4
 
 
-def crash_point(u: float) -> int:
-    """Точка взрыва в сотых из равномерного u ∈ [0, 1)."""
+def crash_point(u: float, floor: int = 0) -> int:
+    """Точка взрыва в сотых из равномерного u ∈ [0, 1).
+
+    `floor` — взрыв не раньше этого множителя: u сжимается в хвост кривой, поэтому
+    выше пола распределение то же 1/m, только условное.
+    """
+    if floor > CRASH_EDGE:
+        lo = 1.0 - CRASH_EDGE / floor
+        u = lo + u * (1.0 - lo)
     x = int(CRASH_EDGE / (1.0 - u) + 1e-9) if u < 1.0 else CRASH_CAP   # 99/0.01 это 9900, а не 9899
-    return max(100, min(CRASH_CAP, x))
+    return max(100, floor, min(CRASH_CAP, x))
 
 
 def crash_insurance(bet: int) -> int:
@@ -1529,6 +1545,8 @@ class Bridge:
         self.crash_rounds = 0
         self.crash_best_m = 0                 # лучший забранный множитель
         self.crash_best_win = 0
+        self.crash_low = 0                    # взрывов подряд ниже CRASH_PITY_X
+        self.crash_low_bet = 0                # самая маленькая ставка этой серии
         self._points_loaded = False
 
     # -- обработка события от хука; возвращает True, если снэпшот стал грязным --
@@ -2250,6 +2268,8 @@ class Bridge:
                 self.crash_rounds = max(0, int(crash.get("rounds", 0) or 0))
                 self.crash_best_m = max(0, int(crash.get("best_m", 0) or 0))
                 self.crash_best_win = max(0, int(crash.get("best_win", 0) or 0))
+                self.crash_low = max(0, int(crash.get("low", 0) or 0))
+                self.crash_low_bet = max(0, int(crash.get("low_bet", 0) or 0))
             except (TypeError, ValueError):
                 pass                          # битый блок краша — играем с чистого листа
         lunch = data.get("lunch")
@@ -2276,7 +2296,8 @@ class Bridge:
                           "pick": self.crash_pick, "st": self.crash_st,
                           "cm": self.crash_cm, "win": self.crash_win,
                           "h": list(self.crash_hist), "rounds": self.crash_rounds,
-                          "best_m": self.crash_best_m, "best_win": self.crash_best_win},
+                          "best_m": self.crash_best_m, "best_win": self.crash_best_win,
+                          "low": self.crash_low, "low_bet": self.crash_low_bet},
                 # журнал обедов: состояние, а не настройка, поэтому здесь, а не в
                 # lunch-places.json — тот файл правит человек, и мост в него не пишет
                 "lunch": {"visited": list(self.visit_log),
@@ -2393,6 +2414,12 @@ class Bridge:
         """Закрывает открытый раунд: в историю уходит точка взрыва."""
         self.crash_st = st
         self.crash_hist = ([self.crash_x] + self.crash_hist)[:CRASH_HIST]
+        if self.crash_x < CRASH_PITY_X:
+            self.crash_low_bet = (min(self.crash_low_bet, self.crash_bet) if self.crash_low
+                                  else self.crash_bet)
+            self.crash_low += 1
+        else:
+            self.crash_low = self.crash_low_bet = 0
         if st == CR_BUST:
             self.points += crash_insurance(self.crash_bet)
 
@@ -2429,11 +2456,14 @@ class Bridge:
             return False
         self.points -= bet
         self.crash_bet = bet
-        self.crash_x = crash_point(self._rng.random())
+        pity = self.crash_low >= CRASH_PITY_RUN and bet <= self.crash_low_bet
+        self.crash_x = crash_point(self._rng.random(), CRASH_PITY_X if pity else 0)
         self.crash_st = CR_FLY
         self.crash_rounds += 1
-        self.log.info("краш #%d: ставка %d%s, баллов %d", self.crash_sp, bet,
-                      " (макс)" if pick == CRASH_MAXBET else "", self.points)
+        self.log.info("краш #%d: ставка %d%s%s, баллов %d", self.crash_sp, bet,
+                      " (макс)" if pick == CRASH_MAXBET else "",
+                      " (после серии — не ниже x%.1f)" % (CRASH_PITY_X / 100) if pity else "",
+                      self.points)
         self.save_points()
         self.mark_dirty()
         return True

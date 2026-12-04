@@ -3881,3 +3881,57 @@ def test_crew_folds_harnesses_when_slots_run_out(bridge):
     # 7 групп > 6 мест: харнесы внутри роли сворачиваются, зверь — у самого тревожного
     assert ag == "pc20ic20vb31"
     assert len(ag) == len(b.AGENT_ROLES * 4) - 4
+
+
+def test_crash_point_floor_keeps_the_tail_fair():
+    assert b.crash_point(0.0, 150) == 150, "пол — нижняя граница"
+    assert b.crash_point(0.5, 150) == 300, "выше пола та же 1/m, только условная"
+    assert b.crash_point(1.0, 150) == b.CRASH_CAP
+    n = 20000
+    xs = [b.crash_point((i + 0.5) / n, 150) for i in range(n)]
+    assert abs(sum(x >= 300 for x in xs) / n - 0.5) < 0.01
+
+
+def crash_round(br, bet, x):
+    """Раунд со взрывом ровно на x."""
+    br.crash_go(bet)
+    br.crash_x = x
+    br.crash_bust(br.crash_sp)
+
+
+def test_crash_streak_of_low_busts_guarantees_next(tmp_path):
+    br = crash_bridge(tmp_path, points=100000)
+    br._rng = random.Random(0)
+    for _ in range(b.CRASH_PITY_RUN):
+        crash_round(br, 50, 110)
+    br._rng.random = lambda: 0.0           # без защиты это взрыв на x1.00
+    br.crash_go(50)
+    assert br.crash_x == b.CRASH_PITY_X
+    br.crash_cash(br.crash_sp, 140)
+    assert br.crash_low == 0, "серия оборвалась, гарантия разовая"
+    br.crash_go(50)
+    assert br.crash_x == 100
+
+
+def test_crash_streak_guarantee_not_for_bigger_bet(tmp_path):
+    """Серию ставками по 1 баллу не выменять на гарантию под максимальную ставку."""
+    br = crash_bridge(tmp_path, points=100000)
+    crash_round(br, 50, 120)
+    for _ in range(b.CRASH_PITY_RUN - 1):
+        crash_round(br, 1, 120)
+    br._rng.random = lambda: 0.0
+    br.crash_go(2)
+    assert br.crash_x == 100
+
+
+def test_crash_high_bust_breaks_streak_and_streak_survives_restart(tmp_path):
+    br = crash_bridge(tmp_path, points=100000)
+    crash_round(br, 10, 110)
+    crash_round(br, 10, 500)
+    assert br.crash_low == 0
+    crash_round(br, 10, 110)
+    crash_round(br, 7, 149)
+    br.save_points()
+    again, _ = slot_bridge(tmp_path)
+    again.load_points()
+    assert (again.crash_low, again.crash_low_bet) == (2, 7)
