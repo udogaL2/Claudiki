@@ -2863,26 +2863,51 @@ def crash_bridge(tmp_path, points=1000, seed=3):
 
 def test_crash_point_bounds():
     assert b.crash_point(0.0) == 100, "u=0 — взрыв на старте, ниже x1.00 не бывает"
-    assert b.crash_point(b.CRASH_DUD) == 114, "сразу за «не взлетела» — x1.1/0.96"
-    assert b.crash_point(0.5) == 220
+    assert b.crash_point(0.4) == 200, "до x2 доживают 60%"
     assert b.crash_point(0.999) == b.CRASH_CAP
     assert b.crash_point(0.9999) == b.CRASH_CAP, "выше Луны не летаем"
     assert b.crash_point(1.0) == b.CRASH_CAP
+    xs = [b.crash_point(i / 1000) for i in range(1000)]
+    assert xs == sorted(xs), "кривая монотонна"
 
 
-def test_crash_every_target_returns_the_same(tmp_path):
-    """P(взрыв не раньше m) = EDGE/m: стратегия «ждать x2» и «ждать x20» обязаны
-    давать одну отдачу — иначе одна из них просто правильная, и играть неинтересно."""
-    n = 200_000
-    us = [(i + 0.5) / n for i in range(n)]            # ровная сетка вместо случайности
-    xs = [b.crash_point(u) for u in us]
-    edge = b.CRASH_EDGE / 100
-    for target in (120, 200, 500, 2000):
-        ev = sum(target / 100 for x in xs if x > target) / n
-        assert edge - 0.02 < ev < edge + 0.005, f"цель x{target / 100}: отдача {ev:.3f}"
-    instant = sum(1 for x in xs if x == 100) / n
-    assert abs(instant - b.CRASH_DUD) < 0.001, f"взрыв на старте: {instant:.3f}"
-    assert not any(100 < x < 114 for x in xs), "сразу после старта не взрывается"
+def crash_grid(n=200_000, floor=0):
+    return [b.crash_point((i + 0.5) / n, floor) for i in range(n)]
+
+
+def test_crash_curve_shape():
+    """Форма под то, как играет человек: взрывов между x1.3 и x2 мало (на чистой 1/m
+    их 27% — «до двойки не дойти»), до x2 доживает 60%, хвост честный."""
+    xs = crash_grid()
+    n = len(xs)
+    share = lambda lo, hi: sum(lo <= x < hi for x in xs) / n
+    assert share(130, 200) < 0.18
+    assert abs(sum(x >= 200 for x in xs) / n - 0.6) < 0.01
+    assert abs(sum(x >= 1000 for x in xs) / n - 0.1) < 0.005
+    assert abs(sum(x >= b.CRASH_CAP for x in xs) / n - 0.01) < 0.002, "Луна раз на сотню"
+
+
+def test_crash_early_cash_is_not_free():
+    """Забрать сразу после старта — около нуля: иначе «жать сразу» это баллы без
+    риска и правильная стратегия одна. Смелость доплачивается, но не до раздачи."""
+    xs = crash_grid()
+    n = len(xs)
+    ev = lambda t: sum(t / 100 for x in xs if x > t) / n
+    for t in (102, 105, 110, 120, 130):
+        assert ev(t) < 1.0, f"цель x{t / 100}: отдача {ev(t):.3f}"
+    assert 1.15 < ev(200) < 1.25
+    assert ev(1000) < ev(300) < ev(200)
+    assert 0.97 < ev(2000) < 1.02, "далёкий хвост честный"
+    assert sum(x == 100 for x in xs) > 0, "взрыв на старте возможен"
+
+
+def test_crash_insurance_keeps_every_target_nonnegative():
+    xs = crash_grid(100_000)
+    n = len(xs)
+    c = b.CRASH_INS_PCT / 100
+    for t in (105, 150, 200, 500, 2000):
+        ev = sum(t / 100 if x > t else c for x in xs) / n
+        assert ev >= 0.985, f"цель x{t / 100}: {ev:.3f}"  # сотые режутся вниз
 
 
 def test_crash_go_takes_bet_and_opens_round(tmp_path):
@@ -2953,23 +2978,6 @@ def test_crash_refuses_without_points(tmp_path):
     assert br.crash_go(50) is False
     assert br.points == 0 and br.crash_st == b.CR_REFUSED
     assert br.crash_sp == 1, "отказ — тоже новый номер, иначе плата ждёт ответа вечно"
-
-
-def test_crash_insurance_keeps_every_target_fair_and_nonnegative():
-    """Отдача раунда со страховкой 1 + c·(1 − 1/t): не ниже 1 и без риска-нуля.
-
-    Ракета обязана уметь взорваться сразу — иначе «жать на старте» дало бы баллы
-    без всякого риска, и правильная стратегия была бы одна."""
-    n = 100_000
-    xs = [b.crash_point((i + 0.5) / n) for i in range(n)]
-    c = b.CRASH_INS_PCT / 100
-    evs = {}
-    for t in (105, 150, 200, 500, 2000):
-        evs[t] = sum(t / 100 if x > t else c for x in xs) / n
-        assert evs[t] >= 0.995, f"цель x{t / 100}: {evs[t]:.3f}"
-    assert evs[105] < 1.015, "забирать сразу после старта не должно быть выгодно"
-    assert evs[105] < evs[200] < evs[2000], "смелость доплачивается"
-    assert min(xs) == 100, "взрыв на старте возможен"
 
 
 def test_crash_cap_is_a_share_of_points():
@@ -3888,11 +3896,10 @@ def test_crew_folds_harnesses_when_slots_run_out(bridge):
 
 def test_crash_point_floor_keeps_the_tail_fair():
     assert b.crash_point(0.0, 150) == 150, "пол — нижняя граница"
-    assert b.crash_point(0.5, 150) == 300, "выше пола та же кривая, только условная"
     assert b.crash_point(1.0, 150) == b.CRASH_CAP
-    n = 20000
-    xs = [b.crash_point((i + 0.5) / n, 150) for i in range(n)]
-    assert abs(sum(x >= 300 for x in xs) / n - 0.5) < 0.01
+    xs = crash_grid(20000, 150)
+    want = b.crash_survival(3.0) / b.crash_survival(1.5)
+    assert abs(sum(x >= 300 for x in xs) / len(xs) - want) < 0.01, "выше пола — условная кривая"
 
 
 def crash_round(br, bet, x):
